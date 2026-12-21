@@ -26,7 +26,8 @@
       "target": "esp32s3",
       "defaults": [
         "config/sdkconfig.defaults.uac"
-      ]
+      ],
+      "publish": true
     },
     "esp32s3-usb": {
       "target": "esp32s3",
