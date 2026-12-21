@@ -202,5 +202,11 @@
     "target": "esp32s3",
     "sdkconfig": "config/sdkconfig.defaults;config/sdkconfig.defaults.louder-esp32-s3-mini",
     "core": true
+  },
+  {
+  "name": "esp32s3-uac",
+  "target": "esp32s3",
+  "sdkconfig": "config/sdkconfig.defaults;config/sdkconfig.defaults.uac",
+  "core": true
   }
 ]
