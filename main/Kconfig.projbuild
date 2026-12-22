@@ -266,8 +266,11 @@ menu "Airplay ESP Configuration"
             play the received audio through the same I2S DAC path AirPlay
             uses, sharing the DAC's DSP and volume control.
 
-            AirPlay is suspended while the host is streaming and resumes
-            once the stream goes idle.
+            AirPlay keeps priority: an AirPlay session takes the output from
+            the host, and the host gets it back once the session ends and it
+            is playing audible audio. While the host plays and AirPlay is
+            idle the host holds the output, and AirPlay takes it back as soon
+            as a session starts.
 
             CONFIG_UAC_SAMPLE_RATE must equal the output sample rate
             (no resampling is done on this path), CONFIG_UAC_SPEAKER_CHANNEL_NUM
@@ -278,14 +281,14 @@ menu "Airplay ESP Configuration"
             hold BOOT while resetting to reflash.
 
     config USB_AUDIO_SINK_IDLE_MS
-        int "Idle timeout before AirPlay resumes (ms)"
+        int "Idle timeout before the output is released (ms)"
         depends on USB_AUDIO_SINK
         range 200 30000
         default 2000
         help
             How long the host stream must be silent before the output is
-            handed back to AirPlay. Too short causes churn between tracks;
-            too long delays AirPlay availability after unplugging.
+            handed back. Too short causes churn between tracks; too long
+            delays the output being released after unplugging.
 
     # usb_device_uac hides its own VID/PID/string options when
     # USB_DEVICE_UAC_AS_PART is set, because the descriptors become ours.

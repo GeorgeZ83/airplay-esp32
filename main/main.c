@@ -122,7 +122,14 @@ static void start_airplay_services(void) {
     s_airplay_infrastructure_ready = true;
   }
 
-  audio_output_start();
+  // The USB sink writes I2S directly while the host is playing; AirPlay's
+  // playback task comes back when the sink releases the output.
+#ifdef CONFIG_USB_AUDIO_SINK
+  if (!usb_audio_sink_is_streaming())
+#endif
+  {
+    audio_output_start();
+  }
 
   ESP_ERROR_CHECK(rtsp_server_start());
 
@@ -131,7 +138,7 @@ static void start_airplay_services(void) {
   ESP_LOGI(TAG, "AirPlay ready");
   log_dram("airplay");
 }
-#if defined(CONFIG_BT_A2DP_ENABLE) || defined(CONFIG_USB_AUDIO_SINK)
+#ifdef CONFIG_BT_A2DP_ENABLE
 static void stop_airplay_services(void) {
   if (!s_airplay_started) {
     return;
@@ -191,16 +198,8 @@ static void network_monitor_task(void *pvParameters) {
     if (has_network) {
       ESP_LOGI(TAG, "Network up (eth=%s, wifi=%s)", eth_up ? "yes" : "no",
                wifi_up ? "yes" : "no");
-      // Starting AirPlay here would put its playback task back on I2S
-      // underneath whoever is already driving it; each owner restarts the
-      // services itself once it goes idle.
-      bool output_owned = false;
-#ifdef CONFIG_USB_AUDIO_SINK
-      output_owned = output_owned || usb_audio_sink_is_streaming();
-#endif
-      if (!output_owned) {
-        start_airplay_services();
-      }
+      // start_airplay_services() leaves I2S alone while the USB sink holds it.
+      start_airplay_services();
       if (dns_running) {
         dns_server_stop();
         dns_running = false;
@@ -217,20 +216,21 @@ static void network_monitor_task(void *pvParameters) {
 }
 
 #ifdef CONFIG_USB_AUDIO_SINK
-// The USB host and AirPlay cannot both drive I2S, so hand the output
-// over for as long as the host is streaming.  Called from the sink's
-// writer task.
+// The USB host and AirPlay cannot both drive I2S.  AirPlay stays up and
+// advertised the whole time; only its playback task gives way while the host
+// is playing audible audio, and takes the output back when the sink releases
+// it, either because the host went silent or because an AirPlay session
+// started (see on_airplay_activity()).  Called from the sink's writer task.
 static void on_usb_audio_state_changed(bool streaming) {
 #ifdef CONFIG_SENDSPIN_ENABLE
   sendspin_set_output_available(!streaming);
 #endif
   if (streaming) {
-    ESP_LOGI(TAG, "USB audio streaming — disabling AirPlay");
-    stop_airplay_services();
+    ESP_LOGI(TAG, "USB audio playing — AirPlay idle, output handed to USB");
+    audio_output_stop();
     playback_control_set_source(PLAYBACK_SOURCE_USB);
   } else {
-    ESP_LOGI(TAG, "USB audio idle — re-enabling AirPlay");
-    playback_control_set_source(PLAYBACK_SOURCE_NONE);
+    ESP_LOGI(TAG, "USB audio released the output");
 #ifdef CONFIG_BT_A2DP_ENABLE
     if (bt_a2dp_sink_is_connected()) {
       // Bluetooth owns the output while connected; leave it alone.
@@ -238,14 +238,22 @@ static void on_usb_audio_state_changed(bool streaming) {
       return;
     }
 #endif
-    if (ethernet_is_connected() || wifi_is_connected()) {
-      start_airplay_services();
+    if (s_airplay_started) {
+      audio_output_start();
+      playback_control_set_source(PLAYBACK_SOURCE_AIRPLAY);
+    } else {
+      playback_control_set_source(PLAYBACK_SOURCE_NONE);
+      if (ethernet_is_connected() || wifi_is_connected()) {
+        start_airplay_services();
+      }
     }
   }
 }
 #endif
 
 #ifdef CONFIG_SENDSPIN_ENABLE
+static bool s_sendspin_ready = false;
+
 // Sendspin drives the same I2S channel as AirPlay through its own scheduler, so
 // ownership swaps whole rather than mixing: the two run off different clocks --
 // Apple's PTP domain and the Sendspin server's -- and one DMA ring cannot
@@ -301,6 +309,38 @@ static void on_airplay_audio_active(bool active) {
   // sendspin_player_stream_end() stops the playback task on its way out.
   audio_output_start();
   playback_control_set_source(PLAYBACK_SOURCE_AIRPLAY);
+}
+#endif
+
+#if defined(CONFIG_SENDSPIN_ENABLE) || defined(CONFIG_USB_AUDIO_SINK)
+// An AirPlay session claims the output (active) or lets go of it.  AirPlay
+// outranks every other input: the USB sink and Sendspin both give way.
+static void on_airplay_activity(bool active) {
+#ifdef CONFIG_USB_AUDIO_SINK
+  if (active) {
+    // Register AirPlay as a source before the USB sink drops its own, so the
+    // aggregate never falls to nothing in between and power-cycles the
+    // amplifier.  Repeating it is harmless: the aggregate is derived per
+    // source, and Sendspin's handler below emits the same event.
+    playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_CONNECTED,
+                         NULL);
+    // Returns once the sink has released the output and its callback ran.
+    usb_audio_sink_set_output_allowed(false);
+    audio_output_start();
+    playback_control_set_source(PLAYBACK_SOURCE_AIRPLAY);
+  }
+#endif
+#ifdef CONFIG_SENDSPIN_ENABLE
+  if (s_sendspin_ready) {
+    on_airplay_audio_active(active);
+  }
+#endif
+#ifdef CONFIG_USB_AUDIO_SINK
+  if (!active) {
+    // The sink starts on its own if the host is playing.
+    usb_audio_sink_set_output_allowed(true);
+  }
+#endif
 }
 #endif
 
@@ -565,7 +605,7 @@ void app_main(void) {
     if (sendspin_err != ESP_OK) {
       ESP_LOGE(TAG, "Sendspin init failed: %s", esp_err_to_name(sendspin_err));
     } else {
-      audio_receiver_set_activity_callback(on_airplay_audio_active);
+      s_sendspin_ready = true;
     }
     log_dram("sendspin");
   } else {
@@ -597,14 +637,12 @@ void app_main(void) {
   }
 #endif
 
-  bool connected = eth_available || wifi_is_connected();
-  bool output_owned = false;
-#ifdef CONFIG_USB_AUDIO_SINK
-  // A host already streaming owns the output; the sink restarts AirPlay
-  // itself once it goes idle.
-  output_owned = usb_audio_sink_is_streaming();
+#if defined(CONFIG_SENDSPIN_ENABLE) || defined(CONFIG_USB_AUDIO_SINK)
+  audio_receiver_set_activity_callback(on_airplay_activity);
 #endif
-  if (connected && !output_owned) {
+
+  bool connected = eth_available || wifi_is_connected();
+  if (connected) {
     start_airplay_services();
   }
 
