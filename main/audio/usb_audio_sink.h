@@ -12,11 +12,11 @@
  */
 
 /**
- * Called when the sink takes the output (`true`) and gives it up (`false`).
+ * Called when the host's audio stream starts and stops.
  *
  * AirPlay and the USB sink cannot both drive I2S, so the owner of the
- * callback is expected to stop AirPlay's playback task on `true` and start it
- * again on `false`.  Invoked from the sink's writer task, so it may block.
+ * callback is expected to stop the AirPlay services on `true` and restart
+ * them on `false`.  Invoked from the sink's writer task, so it may block.
  */
 typedef void (*usb_audio_sink_state_cb_t)(bool streaming);
 
@@ -26,17 +26,6 @@ typedef void (*usb_audio_sink_state_cb_t)(bool streaming);
 esp_err_t usb_audio_sink_init(usb_audio_sink_state_cb_t state_cb);
 
 /**
- * True while the sink holds the output, i.e. the host is streaming.
+ * True while the host is actively sending audio.
  */
 bool usb_audio_sink_is_streaming(void);
-
-/**
- * Allow or forbid the sink from driving the output.
- *
- * While forbidden the host's packets are read and discarded.  Forbidding
- * while the sink holds the output makes it release the output and call the
- * state callback with `false`; this function returns once that has happened
- * (or after about a second), so the caller may take I2S straight away.
- * Starts allowed.
- */
-void usb_audio_sink_set_output_allowed(bool allowed);

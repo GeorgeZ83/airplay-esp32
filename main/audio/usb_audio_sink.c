@@ -10,12 +10,8 @@
  * and its volume control.
  *
  * Only one source may drive I2S at a time: the state callback lets the
- * application hand the output to the host while it is playing and take it
- * back once the stream has been idle for CONFIG_USB_AUDIO_SINK_IDLE_MS.
- *
- * The application can also forbid the output
- * (usb_audio_sink_set_output_allowed) so a higher-priority source, AirPlay,
- * can hold it; the host's packets are then read and discarded.
+ * application suspend AirPlay while the host is streaming and resume it
+ * once the stream has been idle for CONFIG_USB_AUDIO_SINK_IDLE_MS.
  *
  * Note this is the opposite direction to audio_output_usb.c, which
  * presents the board as a USB *microphone* fed by AirPlay.  The two are
@@ -105,11 +101,6 @@ static TaskHandle_t s_task;
 static usb_audio_sink_state_cb_t s_state_cb;
 
 static volatile bool s_streaming;
-// True from the moment the sink task takes the output until its state callback
-// has returned after giving it up; usb_audio_sink_set_output_allowed() waits
-// on it.  s_streaming goes false earlier, before the callback runs.
-static volatile bool s_owns_output;
-static _Atomic bool s_output_allowed = true;
 static volatile int64_t s_last_rx_us;
 static uint32_t s_dropped;
 static uint32_t s_underruns;
@@ -184,12 +175,6 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx) {
   }
   s_last_rx_us = now;
   atomic_fetch_add(&s_rx_bytes, (uint32_t)len);
-
-  // The host is always read, so its stream never stalls, but nothing is queued
-  // while the output is forbidden (AirPlay holds it).
-  if (!atomic_load(&s_output_allowed)) {
-    return ESP_OK;
-  }
 
   if (xRingbufferSend(ringbuf, buf, len, 0) != pdTRUE) {
     // Either the sink task is still handing I2S over from AirPlay, or the
@@ -297,25 +282,6 @@ static void log_stats(void) {
   }
 }
 
-// Give the output up: the host stopped streaming, or something with a
-// higher priority wants it.  Runs on the sink task.
-static void release_output(const char *why) {
-  (void)take_gap_max_us();
-  ESP_LOGI(TAG,
-           "Host stream %s, releasing output (%" PRIu32 " dropped, %" PRIu32
-           " ms missing, longest gap %" PRIu32 ".%" PRIu32 " ms)",
-           why, s_dropped, atomic_load(&s_missing_ms),
-           s_stream_gap_max_us / 1000, s_stream_gap_max_us % 1000 / 100);
-  s_streaming = false;
-  ringbuf_drain();
-  audio_output_flush();
-  playback_events_emit(PLAYBACK_SOURCE_USB, PLAYBACK_EVENT_DISCONNECTED, NULL);
-  if (s_state_cb != NULL) {
-    s_state_cb(false);
-  }
-  s_owns_output = false;
-}
-
 static void usb_sink_task(void *arg) {
   (void)arg;
   static const int16_t silence[256] = {0};
@@ -325,16 +291,10 @@ static void usb_sink_task(void *arg) {
       // Idle: wait for the host to start pushing frames, then let a small
       // prefetch accumulate before taking the output over from AirPlay.
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-      // Whatever arrived while AirPlay held the output is stale.
-      if (!atomic_load(&s_output_allowed)) {
-        ringbuf_drain();
-        continue;
-      }
       if (ringbuf_filled() < RINGBUF_PREFETCH) {
         continue;
       }
       ESP_LOGI(TAG, "Host stream started");
-      s_owns_output = true;
       s_streaming = true;
       // An AirPlay session may have left the clock at its own rate, and this
       // path writes to I2S directly without resampling.
@@ -365,12 +325,6 @@ static void usb_sink_task(void *arg) {
     apply_host_controls();
     log_stats();
 
-    // Something with a higher priority wants the output.
-    if (!atomic_load(&s_output_allowed)) {
-      release_output("output taken");
-      continue;
-    }
-
     size_t item_size = 0;
     void *data =
         xRingbufferReceiveUpTo(s_ringbuf, &item_size, pdMS_TO_TICKS(20), 512);
@@ -381,7 +335,21 @@ static void usb_sink_task(void *arg) {
     }
 
     if (esp_timer_get_time() - s_last_rx_us > IDLE_TIMEOUT_US) {
-      release_output("idle");
+      (void)take_gap_max_us();
+      ESP_LOGI(TAG,
+               "Host stream idle, releasing output (%" PRIu32
+               " dropped, %" PRIu32 " ms missing, longest gap %" PRIu32
+               ".%" PRIu32 " ms)",
+               s_dropped, atomic_load(&s_missing_ms),
+               s_stream_gap_max_us / 1000, s_stream_gap_max_us % 1000 / 100);
+      s_streaming = false;
+      ringbuf_drain();
+      audio_output_flush();
+      playback_events_emit(PLAYBACK_SOURCE_USB, PLAYBACK_EVENT_DISCONNECTED,
+                           NULL);
+      if (s_state_cb != NULL) {
+        s_state_cb(false);
+      }
       continue;
     }
 
@@ -467,20 +435,4 @@ esp_err_t usb_audio_sink_init(usb_audio_sink_state_cb_t state_cb) {
 
 bool usb_audio_sink_is_streaming(void) {
   return s_streaming;
-}
-
-void usb_audio_sink_set_output_allowed(bool allowed) {
-  atomic_store(&s_output_allowed, allowed);
-  if (allowed || s_task == NULL) {
-    return;
-  }
-  // The sink task checks the flag at least every 20 ms while streaming and
-  // gives the output up on its own.  Wait for that, state callback included,
-  // so the caller can start driving I2S as soon as this returns.
-  for (int i = 0; i < 100 && s_owns_output; i++) {
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-  if (s_owns_output) {
-    ESP_LOGW(TAG, "Sink did not release the output within 1 s");
-  }
 }
