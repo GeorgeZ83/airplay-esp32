@@ -367,6 +367,28 @@ bool playback_control_is_muted(void) {
   return s_muted;
 }
 
+// The same curve an AirPlay session applies to its own level (0 dB is full
+// scale, -30 dB is silence, squared in between), so a Sendspin server's slider
+// feels like AirPlay's.
+int32_t playback_control_sendspin_gain_q15(void) {
+  if (s_muted) {
+    return 0;
+  }
+  float db = 0.0f;
+  if (settings_get_volume(&db) != ESP_OK) {
+    return 32768;
+  }
+  if (db <= VOLUME_MIN_DB) {
+    return 0;
+  }
+  if (db >= VOLUME_MAX_DB) {
+    return 32768;
+  }
+  const float normalized =
+      (db - VOLUME_MIN_DB) / (VOLUME_MAX_DB - VOLUME_MIN_DB);
+  return (int32_t)(normalized * normalized * 32768.0f);
+}
+
 int playback_control_get_volume_percent(void) {
   if (s_muted) {
     return 0;

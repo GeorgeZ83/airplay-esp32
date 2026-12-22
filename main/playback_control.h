@@ -37,6 +37,13 @@ void playback_control_set_source(playback_source_t source);
 playback_source_t playback_control_get_source(void);
 
 /**
+ * Software gain for the Sendspin source, as a Q15 factor (32768 = unity).
+ * Follows the level and mute the Sendspin server sets, so a DAC with no
+ * volume control of its own still changes loudness. 0 while muted.
+ */
+int32_t playback_control_sendspin_gain_q15(void);
+
+/**
  * Toggle play/pause.
  */
 void playback_control_play_pause(void);
