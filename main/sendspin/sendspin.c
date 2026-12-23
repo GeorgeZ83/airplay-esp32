@@ -2263,8 +2263,10 @@ void sendspin_set_output_available(bool available) {
      * stopped, and a stopped queue does not restart itself when the player
      * comes back. Pausing it first leaves something to resume. */
     if (s_role_controller && (s_ctrl_commands & (1U << SENDSPIN_CMD_PAUSE))) {
+      /* Paused, and left paused: sending play again when the output comes
+       * back would restart music nobody asked for, for instance when the TV
+       * is switched off, and would override a stop or pause made earlier. */
       sendspin_send_controller_command(SENDSPIN_CMD_PAUSE);
-      s_resume_on_release = true;
     }
     /* Sendspin no longer holds the output, so it no longer holds the display
      * or the amplifier either. Without this the source stays PLAYING for ever
