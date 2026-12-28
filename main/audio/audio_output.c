@@ -11,6 +11,7 @@
 #include "audio_resample.h"
 #include "dac.h"
 #include "led.h"
+#include "playback_control.h"
 #include "settings.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
@@ -361,6 +362,16 @@ static const void *delayed(void *words, size_t frames) {
 // ahead of the volume so its filters see full-resolution samples. Returns
 // the words for I2S, @p frames of them: @p buf itself, made over in place,
 // with 16-bit words, else @p bufs->words.
+// The playback task serves AirPlay and Sendspin. AirPlay's level lives in its
+// session. Sendspin has no session of its own, so its level and mute come from
+// playback_control; without this the gain stayed at the AirPlay default.
+static int32_t source_volume_q15(void) {
+  if (playback_control_get_source() == PLAYBACK_SOURCE_SENDSPIN) {
+    return playback_control_sendspin_gain_q15();
+  }
+  return airplay_get_volume_q15();
+}
+
 static const void *process_pcm(int16_t *buf, size_t frames, int32_t volume_q15,
                                const out_bufs_t *bufs) {
   // out_bufs_alloc() made words for a wide output and eq for the EQ, and a
@@ -462,7 +473,7 @@ static void playback_task(void *arg) {
         play_buf = resample_buf;
       }
       const void *words =
-          process_pcm(play_buf, play_samples, airplay_get_volume_q15(), &out);
+          process_pcm(play_buf, play_samples, source_volume_q15(), &out);
       feed_led(words, play_samples);
       output_stage_push(&s_stage, words, play_samples * OUT_FRAME_BYTES,
                         write_descs, NULL);
@@ -476,7 +487,7 @@ static void playback_task(void *arg) {
       // audio arrives.
       memset(pcm, 0, (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t));
       const void *words =
-          process_pcm(pcm, FRAME_SAMPLES, airplay_get_volume_q15(), &out);
+          process_pcm(pcm, FRAME_SAMPLES, source_volume_q15(), &out);
       feed_led(words, FRAME_SAMPLES);
       output_stage_push(&s_stage, words,
                         (size_t)FRAME_SAMPLES * OUT_FRAME_BYTES, write_descs,
